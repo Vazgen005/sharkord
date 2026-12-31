@@ -23,10 +23,12 @@ import type {
   TPluginMessageComponentsByPlugin,
   TPluginMetadata,
   TPluginPagesMap,
+  TPluginStreamComponentsByPlugin,
   TPluginTab,
   TPluginTabsMap,
   TPublicServerSettings,
   TReadStateMap,
+  TServerAlerts,
   TServerInfo,
   TThreadFollowUpdate,
   TThreadReadState,
@@ -44,6 +46,7 @@ import {
   upsertFollowedThread
 } from './helpers';
 import type {
+  TActivePluginPage,
   TDisconnectInfo,
   TMessagesMap,
   TReconnectState,
@@ -60,6 +63,7 @@ export interface IServerState {
   categories: TCategory[];
   channels: TChannel[];
   emojis: TJoinedEmoji[];
+  alerts: TServerAlerts;
   ownUserId: number | undefined;
   ownUserPasswordSet: boolean;
   selectedChannelId: number | undefined;
@@ -77,6 +81,7 @@ export interface IServerState {
     [conversationKey: string]: number[];
   };
   voiceMap: TVoiceMap;
+  speakingUserIds: number[];
   voiceReactions: {
     [userId: number]: TVoiceReaction[];
   };
@@ -99,11 +104,11 @@ export interface IServerState {
   alwaysShowVoiceControls: boolean;
   pluginComponents: TPluginComponentsMap;
   pluginMessageComponents: TPluginMessageComponentsByPlugin;
+  pluginStreamComponents: TPluginStreamComponentsByPlugin;
   pluginTabs: TPluginTabsMap;
   pluginPages: TPluginPagesMap;
   pluginCapabilityAccess: TPluginCapabilityAccessRule[];
-  activeFullscreenPluginId: string | undefined;
-  activePluginPageId: string | undefined;
+  activePluginPage: TActivePluginPage | undefined;
   dmsOpen: boolean;
   threadsOpen: boolean;
 }
@@ -119,6 +124,7 @@ const initialState: IServerState = {
   categories: [],
   channels: [],
   emojis: [],
+  alerts: {},
   selectedChannelId: undefined,
   currentVoiceChannelId: undefined,
   voiceMoveTargetChannelId: undefined,
@@ -131,6 +137,7 @@ const initialState: IServerState = {
   loadingInfo: false,
   typingMap: {},
   voiceMap: {},
+  speakingUserIds: [],
   voiceReactions: {},
   externalStreamsMap: {},
   ownVoiceState: {
@@ -163,11 +170,11 @@ const initialState: IServerState = {
   ),
   pluginComponents: {},
   pluginMessageComponents: {},
+  pluginStreamComponents: {},
   pluginTabs: {},
   pluginPages: {},
   pluginCapabilityAccess: [],
-  activeFullscreenPluginId: undefined,
-  activePluginPageId: undefined,
+  activePluginPage: undefined,
   dmsOpen: false,
   threadsOpen: false,
   hideOwnScreenShare: getLocalStorageItemBool(
@@ -180,8 +187,7 @@ const closeMainViews = (state: IServerState) => {
   state.selectedChannelId = undefined;
   state.dmsOpen = false;
   state.threadsOpen = false;
-  state.activeFullscreenPluginId = undefined;
-  state.activePluginPageId = undefined;
+  state.activePluginPage = undefined;
 };
 
 export const serverSlice = createSlice({
@@ -648,6 +654,19 @@ export const serverSlice = createSlice({
 
       state.selectedChannelId = action.payload;
     },
+    setUserSpeaking: (
+      state,
+      { payload }: PayloadAction<{ userId: number; speaking: boolean }>
+    ) => {
+      const { userId, speaking } = payload;
+      const index = state.speakingUserIds.indexOf(userId);
+
+      if (speaking && index === -1) {
+        state.speakingUserIds.push(userId);
+      } else if (!speaking && index !== -1) {
+        state.speakingUserIds.splice(index, 1);
+      }
+    },
     setCurrentVoiceChannelId: (
       state,
       action: PayloadAction<number | undefined>
@@ -749,6 +768,9 @@ export const serverSlice = createSlice({
         ...state.emojis[index],
         ...action.payload.emoji
       };
+    },
+    setServerAlerts: (state, action: PayloadAction<TServerAlerts>) => {
+      state.alerts = action.payload;
     },
     addEmoji: (state, action: PayloadAction<TJoinedEmoji>) => {
       const exists = state.emojis.find((e) => e.id === action.payload.id);
@@ -961,6 +983,18 @@ export const serverSlice = createSlice({
     // PLUGINS ------------------------------------------------------------
 
     setPluginsMetadata: (state, action: PayloadAction<TPluginMetadata[]>) => {
+      const activeIds = new Set(action.payload.map(({ pluginId }) => pluginId));
+
+      for (const { pluginId } of state.pluginsMetadata) {
+        if (activeIds.has(pluginId)) continue;
+
+        delete state.pluginComponents[pluginId];
+        delete state.pluginPages[pluginId];
+        delete state.pluginMessageComponents[pluginId];
+        delete state.pluginStreamComponents[pluginId];
+        delete state.pluginTabs[pluginId];
+      }
+
       state.pluginsMetadata = action.payload;
     },
     setPluginCommands: (state, action: PayloadAction<TCommandsMapByPlugin>) => {
@@ -996,14 +1030,19 @@ export const serverSlice = createSlice({
     ) => {
       state.pluginMessageComponents = action.payload;
     },
-    setActiveFullscreenPluginId: (
+    setPluginStreamComponents: (
       state,
-      action: PayloadAction<{ pluginId: string; pageId?: string } | undefined>
+      action: PayloadAction<TPluginStreamComponentsByPlugin>
+    ) => {
+      state.pluginStreamComponents = action.payload;
+    },
+    setActivePluginPage: (
+      state,
+      action: PayloadAction<TActivePluginPage | undefined>
     ) => {
       if (action.payload) closeMainViews(state);
 
-      state.activeFullscreenPluginId = action.payload?.pluginId;
-      state.activePluginPageId = action.payload?.pageId;
+      state.activePluginPage = action.payload;
     },
 
     // OTHERS ------------------------------------------------------------

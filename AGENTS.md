@@ -67,10 +67,11 @@ Conventions:
 - Use `protectedProcedure`. Every procedure is rate limited by the global limit from the
   server settings; add `.meta({ rateLimit: RateLimiter.X })` only when the route needs a
   different one (see the security check order below).
-- Imports are auto-organized by prettier — don't hand-sort.
+- Imports are auto-organized by `bun fmt` — don't hand-sort.
 - **ALWAYS** use modern ES6+ syntax: `const`/`let`, arrow functions, destructuring, template literals, etc.
 
-Run `bun run magic` (lint:fix + format + check-types) before finishing; CI enforces it.
+Run `bun run magic` from the repo root (lint:fix + format + check-types) before finishing; CI enforces it.
+The lint rules live in `bunfig.toml`, there are no per-workspace configs or scripts.
 
 ### Don't repeat, and put code where it belongs
 
@@ -237,8 +238,10 @@ How server tests work:
   file, and reference it from the test by its seeded id. Append new rows **after** the
   existing ones so the ids already asserted on elsewhere do not shift, and check
   `setup.test.ts` (it asserts the seeded row counts) when you add one.
-- Every test file runs in **one process**, in an order that depends on the checkout, so
-  anything a test leaves behind reaches whichever file runs next. Never use `mock.module`
+- `bun run test` spreads the server's test files over parallel workers, each with its own
+  `data-test` directory and voice port. Plain `bun test` in `apps/server` runs every file in
+  **one process**, in an order that depends on the checkout, so anything a test leaves
+  behind reaches whichever file runs next. Both have to pass. Never use `mock.module`
   in a test: it replaces the module for the rest of the run and `mock.restore()` does not
   undo it. Use `spyOn` on the module object instead (`import * as x from '...'`), which the
   global `afterEach` in `setup.ts` restores. Any process wide state a test changes
@@ -429,12 +432,36 @@ Bump once per branch: if it is already higher than on `development`, leave it. N
 matches. The shell's own IPC (`IpcChannel`, `window.desktop`) is not the bridge and needs no
 bump.
 
+### Plugin SDK version
+
+Every time `PLUGIN_SDK_VERSION` (`packages/shared/src/plugins/manifest.ts`) changes, add a
+migration guide to the docs in the same branch, in the website repository under
+`content/docs/plugins/migrations/`:
+
+- One page per version, named after the version it migrates to (`v4.mdx` for v3 to v4),
+  listed in that folder's `meta.json` and in the table in `index.mdx`.
+- Cover every breaking change with a before/after example: what was removed or renamed,
+  what replaces it, and which changes need a decision from the plugin author rather than a
+  rename.
+- Say what happens to existing servers on upgrade (disabled plugins, settings that are kept
+  or dropped).
+
+Remove old APIs outright. Don't keep compatibility shims, deprecation types or errors that
+detect leftover usage of a removed API.
+
 ## Style
 
+- Separate logical chunks of code with a blank line. Keep related statements together
+  and leave space between steps such as setup, validation, the main operation and
+  the final return. Follow the spacing in nearby code.
 - Never use dashes (—) in code, comments, UI strings or commit messages.
 - Always start comments with lowercase.
 - Comment edge cases, non-obvious context and **why**. Never restate what the code says.
 - NEVER comment in the middle of a react component's JSX, or inside a type definition.
+- Always use braces and a separate line for the body of an `if`, `else if` or `else`.
+  Only simple control flow such as `if (!ready) return;`, `continue` or `break` may
+  stay inline. Always use braces for function calls, assignments and other side
+  effects, including calls inside a `return`.
 - NEVER nest ternaries. One `a ? b : c` is fine; a ternary inside another one's branches is
   not, in code or in JSX. Use an early return, a lookup object, or an `if`/`else` assigned to a
   `let`. If the branches are what a component renders, split it into two components or pull the
@@ -471,3 +498,4 @@ bump.
   promise nobody awaits) as deliberate instead of leaving it visible. If the promise genuinely
   cannot be awaited, either handle its failure with a `.catch()` or say why in a comment.
 - Do NOT comment on everything. Comments are for context and explain possible edge cases, not for restating what the code does.
+- Do NOT leave your own reasoning comments in the code.

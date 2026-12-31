@@ -14,10 +14,12 @@ import { HotkeySourceController } from './components/hotkey-source-controller/in
 import { KeyboardController } from './components/keyboard-controller/index.tsx';
 import { NotificationsController } from './components/notifications-controller';
 import { PluginsController } from './components/plugins-controller/index.tsx';
+import { ReadStateController } from './components/read-state-controller';
 import { AutoLoginController } from './components/routing/auto-login-controller.tsx';
 import { Routing } from './components/routing/index.tsx';
 import { ServerScreensProvider } from './components/server-screens/index.tsx';
 import { ThemeProvider } from './components/theme-provider/index.tsx';
+import { VolumeControlProvider } from './components/voice-provider/volume-control-context';
 import { exposePluginStore } from './features/server/plugins/plugin-store.ts';
 import { store } from './features/store.ts';
 import { exposeLibs, exposeReact } from './helpers/exposes.ts';
@@ -48,12 +50,15 @@ createRoot(document.getElementById('root')!).render(
           <HotkeySourceController />
           <DesktopController />
           <NotificationsController />
+          <ReadStateController />
           <DevicesProvider>
-            <PluginsController />
-            <DialogsProvider />
-            <ServerScreensProvider />
-            <AutoLoginController />
-            <Routing />
+            <VolumeControlProvider>
+              <PluginsController />
+              <DialogsProvider />
+              <ServerScreensProvider />
+              <AutoLoginController />
+              <Routing />
+            </VolumeControlProvider>
           </DevicesProvider>
         </Provider>
       </GlobalErrorBoundary>

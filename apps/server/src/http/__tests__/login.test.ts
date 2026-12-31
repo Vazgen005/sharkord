@@ -12,6 +12,7 @@ import {
   channels,
   invites,
   messages,
+  passwordRecoveryCodes,
   roles,
   settings,
   userRoles,
@@ -78,6 +79,21 @@ describe('/login', () => {
     expect(data.errors).not.toHaveProperty('password');
   });
 
+  test('should reject a correct password that is still stored as a SHA256 hash', async () => {
+    await tdb
+      .update(users)
+      .set({ password: await sha256('password123') })
+      .where(eq(users.identity, 'testowner'));
+
+    const response = await login('testowner', 'password123');
+
+    expect(response.status).toBe(400);
+
+    const data: any = await response.json();
+
+    expect(data.errors).toHaveProperty('identity', 'Invalid credentials');
+  });
+
   test('should return the same generic error for an unknown identity when registration is closed', async () => {
     await tdb.update(settings).set({ allowNewUsers: false });
 
@@ -109,6 +125,46 @@ describe('/login', () => {
 
     expect(newUser).toBeTruthy();
     expect(newUser?.name).toStartWith('SharkordUser');
+  });
+
+  test('should give a new account a recovery code', async () => {
+    const response = await login('newuser', 'newpassword123');
+    const data = (await response.json()) as { recoveryCode?: string };
+
+    expect(data.recoveryCode).toMatch(/^([0-9A-Z]{4}-){6}[0-9A-Z]{4}$/);
+
+    const newUser = await tdb
+      .select({ id: users.id })
+      .from(users)
+      .where(eq(users.identity, 'newuser'))
+      .get();
+
+    const row = await tdb
+      .select({ codeHash: passwordRecoveryCodes.codeHash })
+      .from(passwordRecoveryCodes)
+      .where(eq(passwordRecoveryCodes.userId, newUser!.id))
+      .get();
+
+    expect(row?.codeHash).toBe(
+      await sha256(data.recoveryCode!.replace(/-/g, ''))
+    );
+  });
+
+  test('should not give a new account a recovery code while they are disabled', async () => {
+    await tdb.update(settings).set({ allowRecoveryCodes: false });
+
+    const response = await login('newuser', 'newpassword123');
+    const data = (await response.json()) as { recoveryCode?: string };
+
+    expect(response.status).toBe(200);
+    expect(data.recoveryCode).toBeUndefined();
+  });
+
+  test('should not give an existing account a recovery code on login', async () => {
+    const response = await login('testowner', 'password123');
+    const data = (await response.json()) as { recoveryCode?: string };
+
+    expect(data.recoveryCode).toBeUndefined();
   });
 
   test('should mark all existing messages as read for first-time users', async () => {

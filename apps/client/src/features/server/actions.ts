@@ -14,24 +14,34 @@ import {
 import { TRPCClientError } from '@trpc/client';
 import { throttle } from 'lodash-es';
 import { toast } from 'sonner';
+import {
+  selectedDmChannelIdSelector,
+  voiceChatSidebarDataSelector
+} from '../app/selectors';
 import { appSliceActions } from '../app/slice';
 import { openDialog } from '../dialogs/actions';
 import { store } from '../store';
 import {
   channelReadStateByIdSelector,
   currentVoiceChannelIdSelector,
-  isChannelTextVisibleByIdSelector
+  isChannelTextVisibleByIdSelector,
+  selectedChannelIdSelector
 } from './channels/selectors';
 import { startFileTokenRefresh, stopFileTokenRefresh } from './files/actions';
 import {
   processPluginComponents,
   setPluginCapabilityAccess,
-  setPluginCommands,
-  setPluginComponents
+  setPluginCommands
 } from './plugins/actions';
+import { dispatchClientEvent } from './plugins/client-events';
+import { dismissUnloadedPluginToasts } from './plugins/plugin-toast';
 import { connectedSelector, infoSelector } from './selectors';
 import { serverSliceActions } from './slice';
-import { SoundType, type TDisconnectInfo } from './types';
+import {
+  SoundType,
+  type TActivePluginPage,
+  type TDisconnectInfo
+} from './types';
 
 let unsubscribeFromServer: (() => void) | null = null;
 
@@ -40,6 +50,7 @@ export const setConnected = (status: boolean) => {
 };
 
 export const resetServerState = () => {
+  dismissUnloadedPluginToasts([]);
   store.dispatch(serverSliceActions.resetState());
 };
 
@@ -61,15 +72,8 @@ export const setInfo = (info: TServerInfo | undefined) => {
   store.dispatch(serverSliceActions.setInfo(info));
 };
 
-export const setActiveFullscreenPluginId = (
-  pluginId: string | undefined,
-  pageId?: string
-) => {
-  store.dispatch(
-    serverSliceActions.setActiveFullscreenPluginId(
-      pluginId ? { pluginId, pageId } : undefined
-    )
-  );
+export const setActivePluginPage = (page: TActivePluginPage | undefined) => {
+  store.dispatch(serverSliceActions.setActivePluginPage(page));
 };
 
 export const connect = async () => {
@@ -133,11 +137,7 @@ export const joinServer = async (handshakeHash: string, password?: string) => {
   setPluginCommands(data.commands);
   setPluginCapabilityAccess(data.pluginCapabilityAccess);
 
-  const components = await processPluginComponents(
-    data.pluginIdsWithComponents
-  );
-
-  setPluginComponents(components);
+  await processPluginComponents(data.pluginIdsWithComponents);
 
   return {
     showWelcomeDialog: data.showWelcomeDialog
@@ -202,6 +202,7 @@ export const reconnectToServer = (info: TDisconnectInfo) => {
 
   if (reconnectAttempt === 0) {
     playSound(SoundType.SERVER_RECONNECTING);
+    dispatchClientEvent('connection:lost', {});
   }
 
   reconnectAttempt += 1;
@@ -236,8 +237,10 @@ export const reconnectToServer = (info: TDisconnectInfo) => {
       // connect() opens the password dialog instead of joining when the server asks for one,
       // so reconnecting stays true until setInitialData clears it
       await connect();
+
       cancelReconnect();
       playSound(SoundType.SERVER_RECONNECTED);
+      dispatchClientEvent('connection:restored', {});
 
       pushVoiceDebugEvent('ws', 'reconnected', {
         voiceChannelId: currentVoiceChannelIdSelector(store.getState())
@@ -316,6 +319,23 @@ export const markChannelAsRead = async (
       );
     }
   }
+};
+
+export const markOnScreenChannelsAsRead = () => {
+  const state = store.getState();
+  const selectedChannelId = selectedChannelIdSelector(state);
+  const selectedDmChannelId = selectedDmChannelIdSelector(state);
+  const { channelId: voiceChatChannelId } = voiceChatSidebarDataSelector(state);
+
+  [selectedChannelId, selectedDmChannelId, voiceChatChannelId].forEach(
+    (channelId) => {
+      if (!channelId) return;
+
+      if (isChannelTextVisibleByIdSelector(state, channelId)) {
+        markChannelAsRead(channelId);
+      }
+    }
+  );
 };
 
 const MARK_AS_READ_THROTTLE_MS = 2_000;

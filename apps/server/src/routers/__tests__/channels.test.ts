@@ -4,13 +4,14 @@ import {
   Permission,
   ServerEvents
 } from '@sharkord/shared';
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import {
   createFakeSocket,
   initTest,
   sendMessage
 } from '../../__tests__/helpers';
 import { tdb } from '../../__tests__/setup';
+import * as publishers from '../../db/publishers';
 import { getChannelsReadStatesForUser } from '../../db/queries/channels';
 import { rolePermissions } from '../../db/schema';
 import { VoiceRuntime } from '../../runtimes/voice';
@@ -776,6 +777,55 @@ describe('channels router', () => {
     expect(events).toEqual([{ channelId: 2, count: 0 }]);
   });
 
+  test('should only count a new channel message as unread', async () => {
+    const { caller } = await initTest(1, { socket: createFakeSocket() });
+
+    await initTest(2, { socket: createFakeSocket() });
+
+    const publish = spyOn(publishers, 'publishMessage');
+    const deltas: { userId: number; channelId: number; delta: number }[] = [];
+    const updates: number[] = [];
+
+    const subscriptions = [1, 2].map((userId) => {
+      const events = pubsub.subscribeFor(
+        userId,
+        ServerEvents.CHANNEL_READ_STATES_DELTA
+      );
+
+      return events.subscribe({
+        next: (event) => deltas.push({ userId, ...event })
+      });
+    });
+    const messageUpdates = pubsub.subscribeFor(2, ServerEvents.MESSAGE_UPDATE);
+
+    subscriptions.push(
+      messageUpdates.subscribe({ next: ({ id }) => updates.push(id) })
+    );
+
+    const messageId = await sendMessage(caller, {
+      channelId: 1,
+      content: '<p>New message</p>',
+      files: []
+    });
+
+    await caller.messages.edit({ messageId, content: '<p>Edited message</p>' });
+    await caller.messages.toggleReaction({ messageId, emoji: 'fox' });
+
+    await caller.messages.send({
+      channelId: 1,
+      content: '<p>Reply</p>',
+      files: [],
+      parentMessageId: messageId
+    });
+
+    await Promise.all(publish.mock.results.map(({ value }) => value));
+
+    subscriptions.forEach((subscription) => subscription.unsubscribe());
+
+    expect(updates).toEqual([messageId, messageId]);
+    expect(deltas).toEqual([{ userId: 2, channelId: 1, delta: 1 }]);
+  });
+
   test('should mark channel as read with no messages', async () => {
     const { caller } = await initTest();
 
@@ -1336,6 +1386,77 @@ describe('channels router', () => {
         roleId: 1
       })
     ).rejects.toThrow('Cannot delete DM channel permissions');
+  });
+
+  // the moderator is given MANAGE_CHANNELS but has no access to the private voice channel,
+  // which nobody but the owner can see
+  describe('channel management scope', () => {
+    const MODERATOR_ROLE_ID = 4;
+    const MODERATOR_USER_ID = 5;
+    const PRIVATE_VOICE_ID = 4;
+    const DM_CHANNEL_ID = 3;
+
+    const initModerator = async () => {
+      await tdb.insert(rolePermissions).values({
+        roleId: MODERATOR_ROLE_ID,
+        permission: Permission.MANAGE_CHANNELS,
+        createdAt: Date.now()
+      });
+
+      return initTest(MODERATOR_USER_ID);
+    };
+
+    test('should not get a channel the caller cannot see', async () => {
+      const { caller } = await initModerator();
+
+      await expect(
+        caller.channels.get({ channelId: PRIVATE_VOICE_ID })
+      ).rejects.toThrow('Insufficient channel permissions');
+    });
+
+    test('should not get a DM channel', async () => {
+      const { caller } = await initModerator();
+
+      await expect(
+        caller.channels.get({ channelId: DM_CHANNEL_ID })
+      ).rejects.toThrow('Cannot view DM channels');
+    });
+
+    test('should not make a channel the caller cannot see public', async () => {
+      const { caller } = await initModerator();
+
+      await expect(
+        caller.channels.update({ channelId: PRIVATE_VOICE_ID, private: false })
+      ).rejects.toThrow('Insufficient channel permissions');
+
+      const { caller: owner } = await initTest();
+      const channel = await owner.channels.get({ channelId: PRIVATE_VOICE_ID });
+
+      expect(channel.private).toBe(true);
+    });
+
+    test('should not delete a channel the caller cannot see', async () => {
+      const { caller } = await initModerator();
+
+      await expect(
+        caller.channels.delete({ channelId: PRIVATE_VOICE_ID })
+      ).rejects.toThrow('Insufficient channel permissions');
+
+      const { caller: owner } = await initTest();
+      const channel = await owner.channels.get({ channelId: PRIVATE_VOICE_ID });
+
+      expect(channel.id).toBe(PRIVATE_VOICE_ID);
+    });
+
+    test('should let the caller manage a channel they can see', async () => {
+      const { caller } = await initModerator();
+
+      await caller.channels.update({ channelId: 1, topic: 'moderated' });
+
+      const channel = await caller.channels.get({ channelId: 1 });
+
+      expect(channel.topic).toBe('moderated');
+    });
   });
 
   // the moderator is given MANAGE_CHANNEL_PERMISSIONS but has no access to the private voice

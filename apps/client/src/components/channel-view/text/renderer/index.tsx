@@ -2,7 +2,13 @@ import { ErrorBoundary } from '@/components/error-boundary';
 import { PluginMessageComponents } from '@/components/plugin-message-components';
 import { PluginSlotRenderer } from '@/components/plugin-slot-renderer';
 import { RelativeTime } from '@/components/relative-time';
+import { useDisableEmbeds } from '@/features/app/hooks';
 import { requestConfirmation } from '@/features/dialogs/actions';
+import {
+  useActiveLinkPreviews,
+  useActiveMessageRenderers,
+  useRendersPluginMessageComponents
+} from '@/features/server/hooks';
 import { useOwnUserId, useUserById } from '@/features/server/users/hooks';
 import { getFileUrl } from '@/helpers/get-file-url';
 import { getRenderedUsername } from '@/helpers/get-rendered-username';
@@ -15,17 +21,17 @@ import { useTranslation } from 'react-i18next';
 import { toast } from 'sonner';
 import { FileCard } from '../file-card';
 import { MessageReactions } from '../message-reactions';
-import { YoutubeOverride } from '../overrides/youtube';
+import { CommandResultContext } from '../overrides/command-context';
 import {
   getIsEmojiOnly,
-  getParsedMessageHtml,
-  getYoutubeVideoIds
+  getMessageLinkHrefs,
+  getParsedMessageHtml
 } from './content-cache';
-import { extractMessageOpenGraph } from './helpers';
+import { buildMessageEmbeds, extractMessageOpenGraph } from './helpers';
 import { Media } from './media';
 import { extractMessageMedia } from './media-cache';
+import { MessageEmbeds } from './message-embeds';
 import { MessageRenderFallback } from './message-render-fallback';
-import { OpenGraph } from './open-graph';
 
 type TMessageRendererProps = {
   message: TJoinedMessage;
@@ -44,6 +50,7 @@ const MessageRenderer = memo(
     const { t } = useTranslation();
     const ownUserId = useOwnUserId();
     const editedByUser = useUserById(message.editedBy ?? -1);
+    const disableEmbeds = useDisableEmbeds();
     const isOwnMessage = useMemo(
       () => message.userId === ownUserId,
       [message.userId, ownUserId]
@@ -56,7 +63,31 @@ const MessageRenderer = memo(
       [message.id, message.channelId]
     );
 
-    const messageHtml = useMemo(() => getParsedMessageHtml(message), [message]);
+    const attachments = useMemo(
+      () =>
+        message.files.map((file) => ({
+          file,
+          target: { fileId: file.id, ...pluginProps }
+        })),
+      [message.files, pluginProps]
+    );
+
+    const renderers = useActiveMessageRenderers();
+    const componentsPluginId = message.pluginId ?? message.commandPluginId;
+    const rendersComponents = useRendersPluginMessageComponents(
+      componentsPluginId,
+      message.pluginComponents
+    );
+    const showsComponents = rendersComponents && !disablePluginComponents;
+
+    const messageHtml = useMemo(
+      () =>
+        getParsedMessageHtml(
+          message,
+          disablePluginComponents ? undefined : renderers
+        ),
+      [message, disablePluginComponents, renderers]
+    );
 
     const onRemoveFileClick = useCallback(
       async (fileId: number) => {
@@ -88,18 +119,32 @@ const MessageRenderer = memo(
 
     const allMedia = useMemo(() => extractMessageMedia(message), [message]);
 
-    const youtubeVideoIds = useMemo(
-      () => getYoutubeVideoIds(message),
-      [message]
+    const shownMedia = useMemo(
+      () =>
+        disableEmbeds ? allMedia.filter(({ fromLink }) => !fromLink) : allMedia,
+      [allMedia, disableEmbeds]
     );
 
-    const openGraphPreviews = useMemo(
-      () => extractMessageOpenGraph(message, allMedia),
-      [message, allMedia]
+    const providers = useActiveLinkPreviews();
+
+    const embeds = useMemo(
+      () =>
+        buildMessageEmbeds(
+          getMessageLinkHrefs(message),
+          extractMessageOpenGraph(message, allMedia),
+          providers?.length && !disableEmbeds && !disablePluginComponents
+            ? { providers, message }
+            : undefined
+        ),
+      [message, allMedia, providers, disableEmbeds, disablePluginComponents]
     );
 
     return (
       <div className="flex flex-col gap-1">
+        <PluginSlotRenderer
+          slotId={PluginSlot.MESSAGE_BEFORE_CONTENT}
+          props={pluginProps}
+        />
         <div
           className={cn(
             'prose max-w-full wrap-break-word msg-content',
@@ -112,7 +157,9 @@ const MessageRenderer = memo(
               <MessageRenderFallback error={error} reset={reset} />
             )}
           >
-            {messageHtml}
+            <CommandResultContext.Provider value={showsComponents}>
+              {messageHtml}
+            </CommandResultContext.Provider>
           </ErrorBoundary>
           {message.editedAt && (
             <Tooltip
@@ -138,22 +185,19 @@ const MessageRenderer = memo(
           )}
         </div>
 
-        {message.pluginId &&
-          message.pluginComponents &&
-          !disablePluginComponents && (
-            <PluginMessageComponents
-              pluginId={message.pluginId}
-              messageId={message.id}
-              channelId={message.channelId}
-              components={message.pluginComponents}
-            />
-          )}
+        {showsComponents && componentsPluginId && message.pluginComponents && (
+          <PluginMessageComponents
+            pluginId={componentsPluginId}
+            messageId={message.id}
+            channelId={message.channelId}
+            components={message.pluginComponents}
+          />
+        )}
 
-        {youtubeVideoIds.map((videoId) => (
-          <YoutubeOverride key={videoId} videoId={videoId} />
-        ))}
-        <Media media={allMedia} />
-        <OpenGraph previews={openGraphPreviews} />
+        <Media media={shownMedia} />
+        {!disableEmbeds && embeds.length > 0 && (
+          <MessageEmbeds messageId={message.id} embeds={embeds} />
+        )}
 
         {!disableReactions && (
           <MessageReactions
@@ -167,10 +211,11 @@ const MessageRenderer = memo(
           props={pluginProps}
         />
 
-        {message.files.length > 0 && !disableFiles && (
+        {attachments.length > 0 && !disableFiles && (
           <div className="flex gap-1 flex-wrap">
-            {message.files.map((file) => (
+            {attachments.map(({ file, target }) => (
               <FileCard
+                attachment={target}
                 key={file.id}
                 name={file.originalName}
                 extension={file.extension}

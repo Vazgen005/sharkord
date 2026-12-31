@@ -26,6 +26,7 @@ import { getLogsFolder, initLogger } from './logs/logger';
 import { openLogsFolder } from './logs/open-logs-folder';
 import { buildAppMenu, getAppMenuKey } from './menu/app-menu';
 import { createSourcePicker } from './screen-share/source-picker';
+import { confirmExternalLink } from './servers/confirm-external-link';
 import { confirmMediaAccess } from './servers/confirm-media-access';
 import { confirmRemoveServer } from './servers/confirm-remove-server';
 import { createServerController } from './servers/server-controller';
@@ -90,12 +91,15 @@ const start = () => {
 
   const views = createServerViews(win, shellView, {
     onChange: () => controller.notify(),
+    onIconChange: (serverId) => controller.refresh(serverId),
     onNotificationClick: (serverId) => {
       showWindow();
       controller.select(serverId);
     },
     isMediaAllowed: (serverId) => controller.isMediaAllowed(serverId),
     requestMediaAccess: (server) => confirmMediaAccess(win, controller, server),
+    requestExternalLink: (server, url) =>
+      confirmExternalLink(win, controller, server, url),
     pickSource: sourcePicker.pick,
     shouldCaptureAllAudioOutputs: () => {
       const { settings } = controller.getState();

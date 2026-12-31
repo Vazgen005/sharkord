@@ -36,7 +36,7 @@ import { runHook } from '../plugins/run-hook';
  * 5. Storage limits are checked before finalizing save
  */
 
-const TEMP_FILE_TTL = 1000 * 60 * 1; // 1 minute
+const TEMP_FILE_TTL = 1000 * 60 * 15; // 15 minutes
 
 const MAX_FILE_NAME_BYTES = 255;
 const MAX_EXTENSION_BYTES = 32;
@@ -371,7 +371,6 @@ class FileManager {
     let fileName = buildName('');
     let counter = 2;
 
-    // eslint-disable-next-line no-constant-condition
     while (true) {
       const existingFile = await db
         .select({ id: files.id })
@@ -521,7 +520,7 @@ class FileManager {
     pluginId: string,
     originalName: string,
     data: Uint8Array,
-    type: FileSaveType = FileSaveType.MESSAGE
+    type?: FileSaveType
   ): Promise<TFile> {
     const stagingPath = path.join(
       TMP_PATH,

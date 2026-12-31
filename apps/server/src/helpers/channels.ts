@@ -19,6 +19,9 @@ import { runHook } from '../plugins/run-hook';
 import { enqueueActivityLog } from '../queues/activity-log';
 import { VoiceRuntime } from '../runtimes/voice';
 import { invariant } from '../utils/invariant';
+import type { Context } from '../utils/trpc';
+import { assertChannelAccess } from './assert-channel-access';
+import { parseInput } from './parse-input';
 import { stopRevokedVoiceStreams } from './voice-stream-permissions';
 
 const zChannelName = z.string().min(1).max(27);
@@ -44,7 +47,7 @@ const createChannel = async (
   input: TCreateChannel,
   userId: number | null
 ): Promise<TChannel> => {
-  const values = zCreateChannel.parse(input);
+  const values = parseInput(zCreateChannel, input);
 
   const category = await db
     .select({ id: categories.id })
@@ -148,12 +151,34 @@ const assertNotDirectMessage = async (channelId: number, action: string) => {
   });
 };
 
+const assertCanManageChannel = async (
+  ctx: Context,
+  channelId: number,
+  action: string
+) => {
+  await assertNotDirectMessage(channelId, action);
+
+  const channel = await db
+    .select({ id: channels.id })
+    .from(channels)
+    .where(eq(channels.id, channelId))
+    .limit(1)
+    .get();
+
+  invariant(channel, {
+    code: 'NOT_FOUND',
+    message: 'Channel not found'
+  });
+
+  await assertChannelAccess(ctx, channelId);
+};
+
 const updateChannel = async (
   channelId: number,
   input: TUpdateChannel,
   userId: number | null
 ) => {
-  const parsed = zUpdateChannel.parse(input);
+  const parsed = parseInput(zUpdateChannel, input);
 
   await assertNotDirectMessage(channelId, 'update');
 
@@ -358,6 +383,7 @@ const reorderChannels = async (
 };
 
 export {
+  assertCanManageChannel,
   createChannel,
   deleteChannel,
   MAX_REORDERED_CHANNELS,

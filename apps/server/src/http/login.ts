@@ -1,30 +1,23 @@
 import {
   ActivityLogType,
   DELETED_USER_IDENTITY_AND_NAME,
-  RateLimiter,
-  sha256,
-  type TBeforeLoginPayload
+  RateLimiter
 } from '@sharkord/shared';
 import chalk from 'chalk';
-import { eq } from 'drizzle-orm';
 import http from 'http';
-import jwt from 'jsonwebtoken';
 import z from 'zod';
-import { db } from '../db';
 import { createUser } from '../db/mutations/users';
 import { publishUser } from '../db/publishers';
 import { isInviteValid } from '../db/queries/invites';
-import { getServerToken, getSettings } from '../db/queries/server';
+import { getSettings } from '../db/queries/server';
 import { getUserByIdentity } from '../db/queries/users';
-import { users } from '../db/schema';
 import { getWsInfo } from '../helpers/get-ws-info';
 import { getIpBlockKey } from '../helpers/network';
 import { isLocalLoginDisabled } from '../helpers/oidc/settings';
 import { getLoginLockout, getRateLimit } from '../helpers/rate-limits';
-import { safeCompare } from '../helpers/safe-compare';
+import { issueRecoveryCode } from '../helpers/recovery-codes';
+import { signUserToken } from '../helpers/sign-user-token';
 import { logger } from '../logger';
-import { pluginManager } from '../plugins';
-import { runHook } from '../plugins/run-hook';
 import { enqueueActivityLog } from '../queues/activity-log';
 import {
   createFailedAttemptsLimiter,
@@ -36,6 +29,7 @@ import {
   getJsonBody,
   sendTooManyRequests
 } from './helpers';
+import { runBeforeLogin } from './run-before-login';
 
 const zBody = z.object({
   identity: z
@@ -126,16 +120,10 @@ const loginRouteHandler = async (
   const settings = await getSettings();
   let existingUser = await getUserByIdentity(data.identity);
 
-  await runHook<TBeforeLoginPayload, never>({
-    entries: pluginManager.getHooks('beforeLogin'),
-    payload: {
-      identity: data.identity,
-      ip: connectionInfo?.ip,
-      isExistingUser: !!existingUser
-    },
-    reject: (message) => {
-      throw new HttpValidationError('identity', message);
-    }
+  await runBeforeLogin({
+    identity: data.identity,
+    ip: connectionInfo?.ip,
+    isExistingUser: !!existingUser
   });
 
   const allowed = enforceHttpRateLimit(
@@ -149,6 +137,8 @@ const loginRouteHandler = async (
   );
 
   if (!allowed) return;
+
+  let recoveryCode: string | undefined;
 
   if (!existingUser) {
     let inviteRoleId: number | null = null;
@@ -187,6 +177,13 @@ const loginRouteHandler = async (
     // published only once the registration transaction has committed
     publishUser(registeredUserId, 'create');
 
+    if (settings.allowRecoveryCodes) {
+      ({ code: recoveryCode } = await issueRecoveryCode(
+        registeredUserId,
+        'personal'
+      ));
+    }
+
     if (usedInviteCode) {
       enqueueActivityLog({
         type: ActivityLogType.USED_INVITE,
@@ -197,36 +194,9 @@ const loginRouteHandler = async (
     }
   }
 
-  // temporary logic to migrate old SHA256 password hashes to argon2 on login
-  const isPasswordArgon = existingUser.password.startsWith('$argon2');
-
-  let passwordMatches = false;
-
-  if (isPasswordArgon) {
-    passwordMatches = await Bun.password.verify(
-      data.password,
-      existingUser.password
-    );
-  } else {
-    logger.info(
-      `${chalk.dim('[Auth]')} User "${existingUser.identity}" is using legacy SHA256 password hash, upgrading to argon2...`
-    );
-
-    const hashInputPassword = await sha256(data.password);
-
-    passwordMatches = safeCompare(hashInputPassword, existingUser.password);
-
-    if (passwordMatches) {
-      const argon2Password = await Bun.password.hash(data.password);
-
-      await db
-        .update(users)
-        .set({
-          password: argon2Password
-        })
-        .where(eq(users.id, existingUser.id));
-    }
-  }
+  const passwordMatches =
+    existingUser.password.startsWith('$argon2') &&
+    (await Bun.password.verify(data.password, existingUser.password));
 
   if (!passwordMatches) {
     logger.info(
@@ -243,16 +213,10 @@ const loginRouteHandler = async (
     );
   }
 
-  const token = jwt.sign(
-    { userId: existingUser.id, tokenVersion: existingUser.tokenVersion },
-    await getServerToken(),
-    {
-      expiresIn: '604800s' // 7 days
-    }
-  );
+  const token = await signUserToken(existingUser.id, existingUser.tokenVersion);
 
   res.writeHead(200, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify({ success: true, token }));
+  res.end(JSON.stringify({ success: true, token, recoveryCode }));
 
   return res;
 };

@@ -2,9 +2,11 @@ import { resolveServerUrl } from '@/helpers/get-file-url';
 import type { TJoinedMessage } from '@sharkord/shared';
 import { htmlToDOM, type DOMNode, type Element } from 'html-react-parser';
 import type {
+  TFoundEmbed,
   TFoundMedia,
   TFoundOpenGraph,
-  TMessageMetadataLike
+  TMessageMetadataLike,
+  TPreviewProviders
 } from './types';
 
 const normalizeComparableUrl = (href: string): string => {
@@ -86,18 +88,114 @@ const collectLinkHrefs = (nodes: DOMNode[]): string[] =>
     return childHrefs;
   });
 
-const extractYoutubeVideoIds = (html: string): string[] => {
-  const videoIds = new Set<string>();
+const extractLinkHrefs = (html: string): string[] =>
+  collectLinkHrefs(htmlToDOM(html));
 
-  for (const href of collectLinkHrefs(htmlToDOM(html))) {
-    const { videoId } = getYoutubeInfo(href);
+const matchesPluginLink = (href: string, matches: (url: URL) => boolean) => {
+  if (!/^https?:\/\//i.test(href)) return false;
 
-    if (videoId) {
-      videoIds.add(videoId);
+  try {
+    return matches(new URL(href)) === true;
+  } catch {
+    return false;
+  }
+};
+
+const findPreviewProvider = (href: string, providers: TPreviewProviders) => {
+  for (const { pluginId, renderers } of providers) {
+    const provider = renderers.find(({ matches }) =>
+      matchesPluginLink(href, matches)
+    );
+
+    if (provider) return { pluginId, provider };
+  }
+};
+
+const buildMessageEmbeds = (
+  hrefs: string[],
+  previews: TFoundOpenGraph[],
+  plugins?: {
+    providers: TPreviewProviders;
+    message: Pick<TJoinedMessage, 'id' | 'channelId' | 'userId' | 'metadata'>;
+  }
+): TFoundEmbed[] => {
+  const previewByUrl = new Map(
+    previews.map((preview) => [normalizeComparableUrl(preview.url), preview])
+  );
+  const embeds = new Map<string, TFoundEmbed>();
+
+  const mediaUrls = new Set<string>();
+
+  if (plugins?.providers.length) {
+    for (const entry of plugins.message.metadata ?? []) {
+      if (entry?.url && isMediaMetadata(entry)) {
+        mediaUrls.add(normalizeComparableUrl(entry.url));
+      }
     }
   }
 
-  return [...videoIds];
+  for (const href of hrefs) {
+    const { videoId } = getYoutubeInfo(href);
+
+    if (videoId) {
+      const key = `youtube:${videoId}`;
+
+      if (!embeds.has(key)) {
+        embeds.set(key, { key, type: 'youtube', videoId });
+      }
+
+      continue;
+    }
+
+    const normalized = normalizeComparableUrl(href);
+    const preview = previewByUrl.get(normalized);
+    const key = preview?.key ?? `open-graph:${normalized}`;
+
+    if (embeds.has(key)) continue;
+
+    if (plugins?.providers.length && !mediaUrls.has(normalized)) {
+      const match = findPreviewProvider(href, plugins.providers);
+
+      if (match) {
+        const { id, channelId, userId } = plugins.message;
+
+        embeds.set(key, {
+          key,
+          type: 'plugin',
+          ...match,
+          props: {
+            url: new URL(href),
+            messageId: id,
+            channelId,
+            userId,
+            preview
+          }
+        });
+
+        continue;
+      }
+    }
+
+    if (preview) {
+      embeds.set(preview.key, {
+        key: preview.key,
+        type: 'open_graph',
+        preview
+      });
+    }
+  }
+
+  for (const preview of previews) {
+    if (!embeds.has(preview.key)) {
+      embeds.set(preview.key, {
+        key: preview.key,
+        type: 'open_graph',
+        preview
+      });
+    }
+  }
+
+  return [...embeds.values()];
 };
 
 const hasSpecializedLinkOverride = (href: string): boolean => {
@@ -122,7 +220,7 @@ const extractMessageOpenGraph = (
   const seenPreviewUrls = new Set<string>();
 
   return (message.metadata ?? [])
-    .map((metadata, index) => {
+    .map((metadata) => {
       const metadataEntry = metadata as TMessageMetadataLike;
 
       if (
@@ -153,7 +251,7 @@ const extractMessageOpenGraph = (
       });
 
       const preview: TFoundOpenGraph = {
-        key: `open-graph:${normalizedUrl}:${index}`,
+        key: `open-graph:${normalizedUrl}`,
         url: metadataEntry.url,
         hostname: getDisplayHostname(metadataEntry.url),
         title: metadataEntry.title,
@@ -176,12 +274,14 @@ const extractMessageOpenGraph = (
 };
 
 export {
+  buildMessageEmbeds,
+  extractLinkHrefs,
   extractMessageOpenGraph,
-  extractYoutubeVideoIds,
   getDisplayHostname,
   getYoutubeInfo,
   getYoutubeVideoId,
   hasSpecializedLinkOverride,
   isElementNode,
+  matchesPluginLink,
   normalizeComparableUrl
 };

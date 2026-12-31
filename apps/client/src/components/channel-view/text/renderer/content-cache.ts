@@ -1,13 +1,15 @@
 import { isEmojiOnlyMessage, type TJoinedMessage } from '@sharkord/shared';
 import parse, { type DOMNode } from 'html-react-parser';
 import type { ReactNode } from 'react';
-import { extractYoutubeVideoIds } from './helpers';
+import { extractLinkHrefs } from './helpers';
 import { readFromCache, writeToCache } from './lru-cache';
+import { renderPluginNode, type TActiveRenderers } from './plugin-renderers';
 import { serializer } from './serializer';
 
 const parsedMessageCache = new Map<string, ReactNode>();
+const pluginCaches = new WeakMap<TActiveRenderers, Map<string, ReactNode>>();
 const emojiOnlyCache = new Map<string, boolean>();
-const youtubeVideoIdsCache = new Map<string, string[]>();
+const linkHrefsCache = new Map<string, string[]>();
 
 const hashContent = (content: string) => {
   let hash = 0;
@@ -24,17 +26,38 @@ const hashContent = (content: string) => {
 const getMessageContentCacheKey = (message: TJoinedMessage) =>
   `${message.id}:${message.editedAt ?? 0}:${hashContent(message.content ?? '')}`;
 
-const getParsedMessageHtml = (message: TJoinedMessage) => {
+const getParsedMessageHtml = (
+  message: TJoinedMessage,
+  entries?: TActiveRenderers
+) => {
+  let cache = parsedMessageCache;
+
+  if (entries?.length) {
+    const existing = pluginCaches.get(entries);
+
+    cache = existing ?? new Map<string, ReactNode>();
+
+    if (!existing) {
+      pluginCaches.set(entries, cache);
+    }
+  }
+
   const cacheKey = getMessageContentCacheKey(message);
-  const cached = readFromCache(parsedMessageCache, cacheKey);
+  const cached = readFromCache(cache, cacheKey);
 
   if (cached !== undefined) return cached;
 
   const parsed = parse(message.content ?? '', {
-    replace: (domNode: DOMNode) => serializer(domNode, message.id)
+    replace: (domNode: DOMNode) => {
+      const native = serializer(domNode, message.id);
+
+      if (native || !entries?.length) return native;
+
+      return renderPluginNode(domNode, message, entries);
+    }
   });
 
-  writeToCache(parsedMessageCache, cacheKey, parsed);
+  writeToCache(cache, cacheKey, parsed);
 
   return parsed;
 };
@@ -53,17 +76,17 @@ const getIsEmojiOnly = (message: TJoinedMessage) => {
 };
 
 // embeds render below the message instead of replacing the link to avoid having invalid html
-const getYoutubeVideoIds = (message: TJoinedMessage) => {
+const getMessageLinkHrefs = (message: TJoinedMessage) => {
   const cacheKey = getMessageContentCacheKey(message);
-  const cached = readFromCache(youtubeVideoIdsCache, cacheKey);
+  const cached = readFromCache(linkHrefsCache, cacheKey);
 
   if (cached !== undefined) return cached;
 
-  const youtubeVideoIds = extractYoutubeVideoIds(message.content ?? '');
+  const linkHrefs = extractLinkHrefs(message.content ?? '');
 
-  writeToCache(youtubeVideoIdsCache, cacheKey, youtubeVideoIds);
+  writeToCache(linkHrefsCache, cacheKey, linkHrefs);
 
-  return youtubeVideoIds;
+  return linkHrefs;
 };
 
-export { getIsEmojiOnly, getParsedMessageHtml, getYoutubeVideoIds };
+export { getIsEmojiOnly, getMessageLinkHrefs, getParsedMessageHtml };

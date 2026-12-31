@@ -1,25 +1,35 @@
 import type { TConversationKey } from '@/types';
 import { createSelector } from '@reduxjs/toolkit';
 import {
+  ChannelPermission,
   OWNER_ROLE_ID,
   Permission,
   PLUGIN_NOTIFICATIONS_CAPABILITY,
+  PLUGIN_PAGES_CAPABILITY,
   PluginCapabilityType,
   PluginSlot,
   type TDesktopConnectionState,
   type TJoinedRole,
+  type TPluginMenuSlot,
+  type TPluginMetadata,
   type TPluginPage,
+  type TPluginReactComponent,
   type TPluginStoreState
 } from '@sharkord/shared';
 import { createCachedSelector } from 're-reselect';
+import { shallowEqual } from 'react-redux';
 import {
   appLoadingSelector,
   hotkeysEnabledSelector,
   isAutoConnectingSelector,
   loadingPluginsSelector,
+  mutedChannelIdsSelector,
+  pluginUiSelector,
   selectedDmChannelIdSelector,
   selectedThreadSelector,
-  threadSidebarDataSelector
+  threadSidebarDataSelector,
+  threadSidebarOpenSelector,
+  voiceChatSidebarOpenSelector
 } from '../app/selectors';
 import type { IRootState } from '../store';
 import { categoriesSelector } from './categories/selectors';
@@ -33,9 +43,12 @@ import {
   currentVoiceChannelIdSelector,
   selectedChannelIdSelector
 } from './channels/selectors';
+import { directMessageByChannelIdSelector } from './dms/selectors';
 import { emojisSelector } from './emojis/selectors';
 import {
+  canUsePluginRule,
   canViewChannel,
+  channelAllows,
   getConversationKey,
   hasUnreadMentionInMessages,
   isFatalDisconnect,
@@ -47,7 +60,7 @@ import {
   typingMapSelector
 } from './messages/selectors';
 import {
-  fullscreenPluginIdsSelector,
+  pluginComponentsBySlotSelector,
   pluginComponentsSelector,
   pluginPagesSelector,
   pluginsMetadataSelector
@@ -65,6 +78,7 @@ import {
 } from './users/selectors';
 import {
   ownVoiceStateSelector,
+  speakingUserIdsSelector,
   voiceChannelStateSelector,
   voiceMapSelector
 } from './voice/selectors';
@@ -95,39 +109,10 @@ export const webRtcSimulcastEnabledSelector = (state: IRootState) =>
 
 export const infoSelector = (state: IRootState) => state.server.info;
 
-export const activeFullscreenPluginIdSelector = (state: IRootState) =>
-  state.server.activeFullscreenPluginId;
-
-export const activePluginPageIdSelector = (state: IRootState) =>
-  state.server.activePluginPageId;
+export const activePluginPageSelector = (state: IRootState) =>
+  state.server.activePluginPage;
 
 export const dmsOpenSelector = (state: IRootState) => state.server.dmsOpen;
-
-// mirrors what the content area renders: true when it has no channel, dm or thread to show
-export const isNothingOpenSelector = createSelector(
-  [
-    activeFullscreenPluginIdSelector,
-    threadsOpenSelector,
-    selectedThreadSelector,
-    dmsOpenSelector,
-    selectedDmChannelIdSelector,
-    selectedChannelIdSelector
-  ],
-  (
-    activeFullscreenPluginId,
-    threadsOpen,
-    selectedThread,
-    dmsOpen,
-    selectedDmChannelId,
-    selectedChannelId
-  ) => {
-    if (activeFullscreenPluginId) return false;
-    if (threadsOpen) return !selectedThread;
-    if (dmsOpen) return !selectedDmChannelId;
-
-    return !selectedChannelId;
-  }
-);
 
 export const ownUserRolesSelector = createSelector(
   [ownUserSelector, rolesSelector],
@@ -333,8 +318,19 @@ export const visibleChannelsSelector = createSelector(
     )
 );
 
+export const visibleChannelByIdSelector = createCachedSelector(
+  [visibleChannelsSelector, (_: IRootState, channelId: number) => channelId],
+  (channels, channelId) => channels.find((channel) => channel.id === channelId)
+)((_, channelId: number) => channelId);
+
+const unmutedVisibleChannelsSelector = createSelector(
+  [visibleChannelsSelector, mutedChannelIdsSelector],
+  (channels, mutedChannelIds) =>
+    channels.filter((channel) => !mutedChannelIds.includes(channel.id))
+);
+
 export const totalUnreadCountSelector = createSelector(
-  [visibleChannelsSelector, channelsReadStatesSelector],
+  [unmutedVisibleChannelsSelector, channelsReadStatesSelector],
   (channels, readStates) =>
     channels.reduce(
       (total, channel) => total + (readStates[channel.id] ?? 0),
@@ -375,29 +371,260 @@ export const desktopConnectionStateSelector = createSelector(
   }
 );
 
-export const totalHasUnreadMentionsSelector = createSelector(
+const unreadMentionChannelIdsSelector = createSelector(
   [
-    visibleChannelsSelector,
+    unmutedVisibleChannelsSelector,
     channelsReadStatesSelector,
     messagesMapSelector,
     ownUserIdSelector,
     ownUserRoleIdsSelector
   ],
-  (channels, readStates, messagesMap, ownUserId, ownRoleIds) =>
-    channels.some((channel) => {
-      const unreadCount = readStates[channel.id] ?? 0;
+  (channels, counts, messages, ownId, roles) => {
+    const ids: number[] = [];
 
-      if (channel.isDm) {
-        return unreadCount > 0;
+    for (const channel of channels) {
+      const count = counts[channel.id] ?? 0;
+
+      if (!count) continue;
+
+      const key = getConversationKey({ channelId: channel.id });
+
+      if (
+        channel.isDm ||
+        hasUnreadMentionInMessages(count, messages[key] ?? [], ownId, roles)
+      ) {
+        ids.push(channel.id);
       }
+    }
 
-      return hasUnreadMentionInMessages(
-        unreadCount,
-        messagesMap[getConversationKey({ channelId: channel.id })] ?? [],
-        ownUserId,
-        ownRoleIds
+    return ids;
+  },
+  { memoizeOptions: { resultEqualityCheck: shallowEqual } }
+);
+
+export const totalHasUnreadMentionsSelector = createSelector(
+  unreadMentionChannelIdsSelector,
+  (ids) => ids.length > 0
+);
+
+const pluginThreadSelector = createSelector(
+  [
+    threadSidebarDataSelector,
+    threadsOpenSelector,
+    selectedThreadSelector,
+    visibleChannelsSelector
+  ],
+  (sidebar, threadsOpen, selected, channels) => {
+    const thread = sidebar.isOpen ? sidebar : selected;
+
+    if (!sidebar.isOpen && !threadsOpen) return undefined;
+    if (!thread?.channelId || !thread.parentMessageId) return undefined;
+
+    const { channelId, parentMessageId } = thread;
+
+    if (!channels.some((channel) => channel.id === channelId)) return undefined;
+
+    return { channelId, parentMessageId };
+  },
+  { memoizeOptions: { resultEqualityCheck: shallowEqual } }
+);
+
+const pluginDmSelector = createSelector(
+  [dmsOpenSelector, selectedDmChannelIdSelector, visibleChannelsSelector],
+  (open, id, channels) => {
+    if (!open || !id) return undefined;
+
+    return channels.some((channel) => channel.id === id && channel.isDm)
+      ? id
+      : undefined;
+  }
+);
+
+const pluginChatSelector = createSelector(
+  [
+    visibleChannelsSelector,
+    selectedChannelIdSelector,
+    dmsOpenSelector,
+    pluginDmSelector
+  ],
+  (channels, selectedId, dmsOpen, dmId) => {
+    const channelId = dmsOpen ? dmId : selectedId;
+
+    if (!channelId || !channels.some((channel) => channel.id === channelId)) {
+      return undefined;
+    }
+
+    return getConversationKey({ channelId });
+  }
+);
+
+const pluginThreadKeySelector = createSelector(
+  pluginThreadSelector,
+  (thread) => thread && getConversationKey(thread)
+);
+
+const pluginTypingSelector = (
+  keySelector: (state: IRootState) => TConversationKey | undefined
+) =>
+  createSelector(
+    (state: IRootState) => {
+      const key = keySelector(state);
+
+      if (!key) return DEFAULT_ARRAY as TPluginStoreState['users'];
+
+      return typingUsersByConversationKeySelector(state, key);
+    },
+    (users) => users.map(({ id }) => id),
+    { memoizeOptions: { resultEqualityCheck: shallowEqual } }
+  );
+
+const pluginPinsSelector = createSelector(
+  (state: IRootState) => {
+    const key = pluginChatSelector(state);
+    const messages = messagesMapSelector(state);
+
+    if (key && messages[key]) return messages[key];
+
+    return DEFAULT_ARRAY as TPluginStoreState['loadedPinnedMessages'];
+  },
+  (messages) => {
+    const pins = messages.filter((message) => message.pinned);
+
+    return pins.length
+      ? pins
+      : (DEFAULT_ARRAY as TPluginStoreState['loadedPinnedMessages']);
+  },
+  { memoizeOptions: { resultEqualityCheck: shallowEqual } }
+);
+
+const pluginUnreadSelector = createSelector(
+  [visibleChannelsSelector, channelsReadStatesSelector],
+  (channels, counts) => {
+    const unreadCounts: Record<number, number> = {};
+
+    for (const { id } of channels) {
+      unreadCounts[id] = counts[id] ?? 0;
+    }
+
+    return unreadCounts;
+  }
+);
+
+const pluginVoiceSelector = createSelector(
+  [visibleChannelsSelector, voiceMapSelector],
+  (channels, voice) => {
+    const visible: TPluginStoreState['voiceMap'] = {};
+
+    for (const { id } of channels) {
+      if (voice[id]) {
+        visible[id] = voice[id];
+      }
+    }
+
+    return visible;
+  }
+);
+
+const pluginSpeakersSelector = createSelector(
+  [speakingUserIdsSelector, currentVoiceChannelIdSelector, pluginVoiceSelector],
+  (ids, channelId, voiceMap) => {
+    const users = channelId && voiceMap[channelId]?.users;
+
+    if (!users) return DEFAULT_ARRAY as number[];
+
+    return ids.filter((id) => !!users[id]);
+  },
+  { memoizeOptions: { resultEqualityCheck: shallowEqual } }
+);
+
+const pluginPermissionsSelector = createSelector(
+  [ownUserRolesSelector, isOwnUserOwnerSelector],
+  (roles, owner) => {
+    const permissions = Object.values(Permission);
+
+    return permissions.filter((permission) =>
+      rolesCan(roles, owner, permission)
+    );
+  }
+);
+
+const pluginChannelPermissionsSelector = createSelector(
+  [
+    visibleChannelsSelector,
+    channelPermissionsSelector,
+    isOwnUserOwnerSelector,
+    currentVoiceChannelIdSelector
+  ],
+  (channels, access, owner, currentId) => {
+    const result: TPluginStoreState['channelPermissions'] = {};
+    const permissions = Object.values(ChannelPermission);
+
+    for (const channel of channels) {
+      result[channel.id] = permissions.filter((permission) =>
+        channelAllows(
+          channel,
+          access[channel.id]?.permissions,
+          owner,
+          currentId,
+          permission
+        )
       );
-    })
+    }
+
+    return result;
+  }
+);
+
+export const pluginNavigationSelector = createSelector(
+  [
+    selectedChannelIdSelector,
+    pluginDmSelector,
+    pluginThreadSelector,
+    activePluginPageSelector,
+    threadSidebarOpenSelector,
+    voiceChatSidebarOpenSelector
+  ],
+  (
+    selectedChannelId,
+    selectedDmChannelId,
+    activeThread,
+    activePluginPage,
+    threadSidebarOpen,
+    voiceChatSidebarOpen
+  ) => ({
+    selectedChannelId,
+    selectedDmChannelId,
+    activeThread,
+    activePluginPage,
+    threadSidebarOpen,
+    voiceChatSidebarOpen
+  })
+);
+
+const pluginMessagesSelector = createSelector(
+  [
+    pluginUnreadSelector,
+    totalUnreadCountSelector,
+    unreadMentionChannelIdsSelector,
+    pluginTypingSelector(pluginChatSelector),
+    pluginTypingSelector(pluginThreadKeySelector),
+    pluginPinsSelector
+  ],
+  (
+    unreadCounts,
+    totalUnreadCount,
+    unreadMentionChannelIds,
+    typingUserIds,
+    threadTypingUserIds,
+    loadedPinnedMessages
+  ) => ({
+    unreadCounts,
+    totalUnreadCount,
+    unreadMentionChannelIds,
+    typingUserIds,
+    threadTypingUserIds,
+    loadedPinnedMessages
+  })
 );
 
 // memoized because plugins are told to read this through the store's getState,
@@ -413,11 +640,17 @@ export const mapStateToPluginState = createSelector(
     emojisSelector,
     pluginsMetadataSelector,
     ownUserIdSelector,
-    selectedChannelIdSelector,
     currentVoiceChannelIdSelector,
     ownVoiceStateSelector,
     hotkeysEnabledSelector,
-    publicServerSettingsSelector
+    publicServerSettingsSelector,
+    pluginNavigationSelector,
+    pluginMessagesSelector,
+    pluginPermissionsSelector,
+    pluginChannelPermissionsSelector,
+    pluginVoiceSelector,
+    pluginSpeakersSelector,
+    pluginUiSelector
   ],
   (
     users,
@@ -427,12 +660,25 @@ export const mapStateToPluginState = createSelector(
     emojis,
     plugins,
     ownUserId,
-    selectedChannelId,
     currentVoiceChannelId,
     ownVoiceState,
     hotkeysEnabled,
-    publicSettings
+    publicSettings,
+    navigation,
+    messages,
+    permissions,
+    channelPermissions,
+    voiceMap,
+    speakingUserIds,
+    ui
   ): TPluginStoreState => ({
+    ...navigation,
+    ...messages,
+    ...ui,
+    permissions,
+    channelPermissions,
+    voiceMap,
+    speakingUserIds,
     users,
     channels,
     categories,
@@ -440,7 +686,6 @@ export const mapStateToPluginState = createSelector(
     emojis,
     plugins,
     ownUserId,
-    selectedChannelId,
     currentVoiceChannelId,
     ownVoiceState,
     hotkeysEnabled,
@@ -460,15 +705,13 @@ export const hiddenPluginComponentsSelector = createSelector(
     isOwnUserOwnerSelector
   ],
   (rules, ownUserRoles, isOwner) => {
-    if (isOwner || rules.length === 0) return DEFAULT_HIDDEN_COMPONENTS;
-
-    const ownRoleIds = ownUserRoles.map((role) => role.id);
+    if (rules.length === 0) return DEFAULT_HIDDEN_COMPONENTS;
 
     const hidden = rules
       .filter(
         (rule) =>
           rule.type === PluginCapabilityType.COMPONENT &&
-          !rule.roleIds.some((id) => ownRoleIds.includes(id))
+          !canUsePluginRule(rule, ownUserRoles, isOwner)
       )
       .map((rule) => `${rule.pluginId}:${rule.name}`);
 
@@ -476,9 +719,120 @@ export const hiddenPluginComponentsSelector = createSelector(
   }
 );
 
+const canUsePluginsSelector = createSelector(
+  [ownUserRolesSelector, isOwnUserOwnerSelector],
+  (roles, owner) => rolesCan(roles, owner, Permission.USE_PLUGINS)
+);
+
+const DEFAULT_DIRECT_MESSAGE_PLUGINS: TPluginMetadata[] = [];
+
+export const directMessagePluginsSelector = createSelector(
+  [pluginsMetadataSelector, canUsePluginsSelector],
+  (pluginsMetadata, canUsePlugins) => {
+    if (!canUsePlugins) return DEFAULT_DIRECT_MESSAGE_PLUGINS;
+
+    return pluginsMetadata.filter(({ directMessages }) => directMessages);
+  }
+);
+
+export const isDirectMessageUnavailableSelector = createCachedSelector(
+  [
+    directMessagePluginsSelector,
+    (state: IRootState, channelId: number) =>
+      directMessageByChannelIdSelector(state, channelId)
+  ],
+  (directMessagePlugins, directMessage) => {
+    if (!directMessage?.pluginId) return false;
+
+    return !directMessagePlugins.some(
+      ({ pluginId }) => pluginId === directMessage.pluginId
+    );
+  }
+)((_: IRootState, channelId: number) => channelId);
+
+type TPluginSlotEntry = [pluginId: string, components: TPluginReactComponent[]];
+
+const DEFAULT_SLOT_ENTRIES: TPluginSlotEntry[] = [];
+
+export const visiblePluginSlotEntriesSelector = createCachedSelector(
+  [
+    (state: IRootState, slotId: PluginSlot) =>
+      pluginComponentsBySlotSelector(state, slotId),
+    hiddenPluginComponentsSelector,
+    canUsePluginsSelector,
+    (_: IRootState, slotId: PluginSlot) => slotId
+  ],
+  (componentsBySlot, hidden, canUsePlugins, slotId) => {
+    if (slotId !== PluginSlot.CONNECT_SCREEN && !canUsePlugins) {
+      return DEFAULT_SLOT_ENTRIES;
+    }
+
+    const entries = Object.entries(componentsBySlot).filter(
+      ([pluginId]) => !hidden.includes(`${pluginId}:${slotId}`)
+    );
+
+    return entries.length ? entries : DEFAULT_SLOT_ENTRIES;
+  }
+)((_: IRootState, slotId: PluginSlot) => slotId);
+
+const createActiveRenderersSelector = <
+  S extends PluginSlot.MESSAGE_RENDERER | PluginSlot.LINK_PREVIEW
+>(
+  slot: S
+) =>
+  createSelector(
+    [
+      pluginComponentsSelector,
+      hiddenPluginComponentsSelector,
+      canUsePluginsSelector
+    ],
+    (plugins, hidden, allowed) => {
+      if (!allowed) return [];
+
+      const entries = Object.entries(plugins);
+
+      return entries.flatMap(([pluginId, slots]) => {
+        const renderers = slots[slot];
+
+        if (!renderers?.length || hidden.includes(`${pluginId}:${slot}`))
+          return [];
+
+        return [{ pluginId, renderers }];
+      });
+    }
+  );
+
+export const activeMessageRenderersSelector = createActiveRenderersSelector(
+  PluginSlot.MESSAGE_RENDERER
+);
+
+const linkPreviewProvidersSelector = createActiveRenderersSelector(
+  PluginSlot.LINK_PREVIEW
+);
+
+export const activeLinkPreviewsSelector = createSelector(
+  [linkPreviewProvidersSelector, publicServerSettingsSelector],
+  (providers, settings) =>
+    settings?.enableLinkPreviews ? providers : undefined
+);
+
+export const pluginMenuEntriesSelector = createCachedSelector(
+  pluginComponentsSelector,
+  hiddenPluginComponentsSelector,
+  (_: IRootState, slot: TPluginMenuSlot) => slot,
+  (plugins, hidden, slot) => {
+    const entries = Object.entries(plugins);
+
+    return entries.filter(
+      ([pluginId, slots]) =>
+        slots[slot]?.length && !hidden.includes(`${pluginId}:${slot}`)
+    );
+  }
+)((_, slot) => slot);
+
 export type TSidebarPluginPage = {
   pluginId: string;
-  pageId?: string;
+  pageId: string;
   label: string;
   icon?: TPluginPage['icon'];
 };
@@ -487,29 +841,18 @@ const DEFAULT_SIDEBAR_PAGES: TSidebarPluginPage[] = [];
 
 export const sidebarPluginPagesSelector = createSelector(
   [
-    fullscreenPluginIdsSelector,
     pluginPagesSelector,
     hiddenPluginComponentsSelector,
     ownUserRolesSelector,
     isOwnUserOwnerSelector
   ],
-  (
-    legacyPluginIds,
-    pluginPages,
-    hidden,
-    ownUserRoles,
-    isOwner
-  ): TSidebarPluginPage[] => {
+  (pluginPages, hidden, ownUserRoles, isOwner): TSidebarPluginPage[] => {
     if (!rolesCan(ownUserRoles, isOwner, Permission.USE_PLUGINS)) {
       return DEFAULT_SIDEBAR_PAGES;
     }
 
     const isVisible = (pluginId: string) =>
-      !hidden.includes(`${pluginId}:${PluginSlot.FULL_SCREEN}`);
-
-    const legacy = legacyPluginIds
-      .filter(isVisible)
-      .map((pluginId) => ({ pluginId, label: pluginId }));
+      !hidden.includes(`${pluginId}:${PLUGIN_PAGES_CAPABILITY}`);
 
     const pages = Object.entries(pluginPages)
       .filter(([pluginId]) => isVisible(pluginId))
@@ -522,22 +865,63 @@ export const sidebarPluginPagesSelector = createSelector(
         }))
       );
 
-    return [...legacy, ...pages];
+    return pages;
   }
 );
 
-export const activePluginPageSelector = createSelector(
-  [
-    activeFullscreenPluginIdSelector,
-    activePluginPageIdSelector,
-    sidebarPluginPagesSelector
-  ],
-  (activeFullscreenPluginId, activePluginPageId, sidebarPluginPages) =>
+export const activeSidebarPluginPageSelector = createSelector(
+  [activePluginPageSelector, sidebarPluginPagesSelector],
+  (activePluginPage, sidebarPluginPages) =>
     sidebarPluginPages.find(
       ({ pluginId, pageId }) =>
-        pluginId === activeFullscreenPluginId && pageId === activePluginPageId
+        pluginId === activePluginPage?.pluginId &&
+        pageId === activePluginPage.pageId
     )
 );
+
+export const isNothingOpenSelector = createSelector(
+  [
+    activeSidebarPluginPageSelector,
+    threadsOpenSelector,
+    selectedThreadSelector,
+    dmsOpenSelector,
+    selectedDmChannelIdSelector,
+    selectedChannelIdSelector
+  ],
+  (
+    activePluginPage,
+    threadsOpen,
+    selectedThread,
+    dmsOpen,
+    selectedDmChannelId,
+    selectedChannelId
+  ) => {
+    if (activePluginPage) return false;
+    if (threadsOpen) return !selectedThread;
+    if (dmsOpen) return !selectedDmChannelId;
+
+    return !selectedChannelId;
+  }
+);
+
+export const canUsePluginUiSelector = createCachedSelector(
+  [
+    connectedSelector,
+    pluginComponentsSelector,
+    ownUserRolesSelector,
+    isOwnUserOwnerSelector,
+    (_: IRootState, pluginId: string) => pluginId
+  ],
+  (connected, components, roles, owner, pluginId) => {
+    const slots = components[pluginId];
+
+    if (!slots) return false;
+
+    if (!connected) return Boolean(slots[PluginSlot.CONNECT_SCREEN]);
+
+    return rolesCan(roles, owner, Permission.USE_PLUGINS);
+  }
+)((_state, pluginId) => pluginId);
 
 export const canReceivePluginNotificationsSelector = createCachedSelector(
   [
@@ -570,8 +954,6 @@ export const canUsePluginCapabilitySelector = createCachedSelector(
     ) => name
   ],
   (rules, ownUserRoles, isOwner, pluginId, type, name) => {
-    if (isOwner) return true;
-
     const rule = rules.find(
       (candidate) =>
         candidate.pluginId === pluginId &&
@@ -579,11 +961,14 @@ export const canUsePluginCapabilitySelector = createCachedSelector(
         candidate.name === name
     );
 
-    if (!rule) return true;
+    if (!rule) {
+      return (
+        type === PluginCapabilityType.COMPONENT ||
+        type === PluginCapabilityType.NOTIFICATION
+      );
+    }
 
-    return rule.roleIds.some((roleId) =>
-      ownUserRoles.some((role) => role.id === roleId)
-    );
+    return canUsePluginRule(rule, ownUserRoles, isOwner);
   }
 )(
   (_: IRootState, pluginId: string, type: PluginCapabilityType, name: string) =>

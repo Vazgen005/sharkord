@@ -32,6 +32,7 @@ import {
   stopSystemAudio
 } from '../screen-share/system-audio';
 import { checkForUpdatesIfStale } from '../updater/auto-updater';
+import { classifyLink } from './classify-link';
 
 type TPageState = 'loading' | 'loaded' | 'error';
 
@@ -92,22 +93,13 @@ const isSameOrigin = (first: string, second: string) => {
   }
 };
 
-const openExternal = (url: string) => {
-  // anything but http(s) could launch arbitrary local handlers
-  if (!/^https?:\/\//i.test(url)) {
-    return;
-  }
-
-  shell.openExternal(url).catch((error) => {
-    serversLogger.error('failed to open an external link', error);
-  });
-};
-
 type TServerViewsOptions = {
   onChange: () => void;
+  onIconChange: (serverId: string) => void;
   onNotificationClick: (serverId: string) => void;
   isMediaAllowed: (serverId: string) => boolean;
   requestMediaAccess: (server: TServer) => Promise<boolean>;
+  requestExternalLink: (server: TServer, url: string) => Promise<boolean>;
   pickSource: (sources: DesktopCapturerSource[]) => Promise<string | null>;
   shouldCaptureAllAudioOutputs: () => boolean;
 };
@@ -118,9 +110,11 @@ const createServerViews = (
   shellView: WebContentsView,
   {
     onChange,
+    onIconChange,
     onNotificationClick,
     isMediaAllowed,
     requestMediaAccess,
+    requestExternalLink,
     pickSource,
     shouldCaptureAllAudioOutputs
   }: TServerViewsOptions
@@ -128,11 +122,50 @@ const createServerViews = (
   const views = new Map<string, WebContentsView>();
   const unread = new Map<string, TDesktopUnreadState>();
   const pageStates = new Map<string, TPageState>();
+
+  const openLink = async (server: TServer, url: string) => {
+    const kind = classifyLink(url);
+
+    let scheme = 'invalid';
+
+    if (URL.canParse(url)) {
+      ({ protocol: scheme } = new URL(url));
+    }
+
+    const details = { serverId: server.id, scheme };
+
+    if (kind === 'blocked') {
+      serversLogger.warn('external link blocked', details);
+
+      return;
+    }
+
+    if (kind === 'app') {
+      const isConfirmed = await requestExternalLink(server, url);
+
+      if (!isConfirmed) {
+        serversLogger.info('external link declined', details);
+
+        return;
+      }
+    }
+
+    serversLogger.info('opening external link', details);
+
+    await shell.openExternal(url);
+  };
+
+  const openExternal = (server: TServer, url: string) => {
+    openLink(server, url).catch((error) => {
+      serversLogger.error('failed to open an external link', error);
+    });
+  };
   const connectionStates = new Map<string, TDesktopConnectionState>();
   const connectedClients = new Set<string>();
   const mismatches = new Map<string, TDesktopMismatch>();
   const waiters = new Set<() => void>();
   const displayCaptureAt = new Map<string, number>();
+  const favicons = new Map<string, string>();
   // insertion ordered, the last one joined voice most recently
   const voiceServerIds = new Set<string>();
   let activeId: string | null = null;
@@ -186,6 +219,16 @@ const createServerViews = (
     // a server may redirect elsewhere, as the dev server does to its web client
     serverSession.setPermissionRequestHandler(
       (contents, permission, callback, details) => {
+        if (permission === 'openExternal') {
+          callback(false);
+
+          if ('externalURL' in details && details.externalURL) {
+            openExternal(server, details.externalURL);
+          }
+
+          return;
+        }
+
         const isAllowed =
           ALLOWED_PERMISSIONS.has(permission) &&
           isSameOrigin(details.requestingUrl, contents.getURL());
@@ -366,8 +409,12 @@ const createServerViews = (
 
     view.webContents.on(
       'did-start-navigation',
-      ({ isMainFrame, isSameDocument }) => {
+      ({ url, isMainFrame, isSameDocument, initiator }) => {
         if (!isMainFrame || isSameDocument) {
+          return;
+        }
+
+        if (initiator && !isSameOrigin(url, view.webContents.getURL())) {
           return;
         }
 
@@ -385,6 +432,18 @@ const createServerViews = (
         changed();
       }
     );
+
+    view.webContents.on('page-favicon-updated', (_event, [favicon = '']) => {
+      const previous = favicons.get(server.id);
+
+      favicons.set(server.id, favicon);
+
+      if (previous === undefined || previous === favicon) {
+        return;
+      }
+
+      onIconChange(server.id);
+    });
 
     view.webContents.on('did-finish-load', () => {
       if (pageStates.get(server.id) === 'error') {
@@ -552,18 +611,25 @@ const createServerViews = (
     );
 
     view.webContents.setWindowOpenHandler(({ url }) => {
-      openExternal(url);
+      openExternal(server, url);
 
       return { action: 'deny' };
     });
 
     view.webContents.on('will-navigate', (event, url) => {
-      if (isSameOrigin(url, view.webContents.getURL())) {
+      if (
+        isSameOrigin(url, view.webContents.getURL()) ||
+        isSameOrigin(url, server.url)
+      ) {
         return;
       }
 
       event.preventDefault();
-      openExternal(url);
+      openExternal(server, url);
+    });
+
+    view.webContents.on('will-prevent-unload', (event) => {
+      event.preventDefault();
     });
 
     view.setBackgroundColor(VIEW_BACKGROUND);
@@ -712,6 +778,7 @@ const createServerViews = (
     mismatches.delete(id);
     voiceServerIds.delete(id);
     displayCaptureAt.delete(id);
+    favicons.delete(id);
     // releases anything still waiting on this server to settle
     changed();
 

@@ -13,8 +13,15 @@ import {
   type TThreadTarget
 } from '@/types';
 import { createSlice, type PayloadAction } from '@reduxjs/toolkit';
+import type { TPluginStoreState } from '@sharkord/shared';
+
+export type TPluginUiState = Pick<
+  TPluginStoreState,
+  'theme' | 'language' | 'isMobile' | 'leftSidebarOpen' | 'rightSidebarOpen'
+>;
 
 export interface TAppState {
+  pluginUi: TPluginUiState;
   appLoading: boolean;
   isAutoConnecting: boolean;
   loadingPlugins: boolean;
@@ -29,6 +36,8 @@ export interface TAppState {
   closeVoiceChatOnLeave: boolean;
   freezeAnimatedAvatars: boolean;
   autoLoadYoutubeEmbeds: boolean;
+  alwaysShowAllEmbeds: boolean;
+  disableEmbeds: boolean;
   convertAsciiEmoji: boolean;
   startOnChannelList: boolean;
   pauseNewStreamsByDefault: boolean;
@@ -53,6 +62,13 @@ export interface TAppState {
 }
 
 const initialState: TAppState = {
+  pluginUi: {
+    theme: 'dark',
+    language: 'en',
+    isMobile: false,
+    leftSidebarOpen: false,
+    rightSidebarOpen: false
+  },
   appLoading: true,
   isAutoConnecting: false,
   loadingPlugins: true,
@@ -82,6 +98,11 @@ const initialState: TAppState = {
     LocalStorageKey.AUTO_LOAD_YOUTUBE_EMBEDS,
     false
   ),
+  alwaysShowAllEmbeds: getLocalStorageItemBool(
+    LocalStorageKey.ALWAYS_SHOW_ALL_EMBEDS,
+    false
+  ),
+  disableEmbeds: getLocalStorageItemBool(LocalStorageKey.DISABLE_EMBEDS, false),
   convertAsciiEmoji: getLocalStorageItemBool(
     LocalStorageKey.CONVERT_ASCII_EMOJI,
     true
@@ -157,6 +178,12 @@ export const appSlice = createSlice({
   name: 'app',
   initialState,
   reducers: {
+    updatePluginUi: (state, action: PayloadAction<Partial<TPluginUiState>>) => {
+      state.pluginUi = {
+        ...state.pluginUi,
+        ...action.payload
+      };
+    },
     setAppLoading: (state, action: PayloadAction<boolean>) => {
       state.appLoading = action.payload;
     },
@@ -202,6 +229,12 @@ export const appSlice = createSlice({
     },
     setAutoLoadYoutubeEmbeds: (state, action: PayloadAction<boolean>) => {
       state.autoLoadYoutubeEmbeds = action.payload;
+    },
+    setAlwaysShowAllEmbeds: (state, action: PayloadAction<boolean>) => {
+      state.alwaysShowAllEmbeds = action.payload;
+    },
+    setDisableEmbeds: (state, action: PayloadAction<boolean>) => {
+      state.disableEmbeds = action.payload;
     },
     setConvertAsciiEmoji: (state, action: PayloadAction<boolean>) => {
       state.convertAsciiEmoji = action.payload;

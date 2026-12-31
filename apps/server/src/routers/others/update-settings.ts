@@ -17,8 +17,9 @@ import {
 import { z } from 'zod';
 import { updateSettings } from '../../db/mutations/server';
 import { publishSettings } from '../../db/publishers';
-import { getSettings } from '../../db/queries/server';
+import { getPublicSettings, getSettings } from '../../db/queries/server';
 import { pluginManager } from '../../plugins';
+import { eventBus } from '../../plugins/event-bus';
 import { enqueueActivityLog } from '../../queues/activity-log';
 import { invariant } from '../../utils/invariant';
 import { protectedProcedure } from '../../utils/trpc';
@@ -81,6 +82,7 @@ const zGeneralSettings = z.object({
   password: z.string().min(1).max(32).optional().nullable(),
   onlyAskForPasswordOnFirstJoin: z.boolean().optional(),
   allowNewUsers: z.boolean().optional(),
+  allowRecoveryCodes: z.boolean().optional(),
   directMessagesEnabled: z.boolean().optional(),
   enablePlugins: z.boolean().optional(),
   webRtcSimulcastEnabled: z.boolean().optional(),
@@ -139,7 +141,8 @@ const updateSettingsRoute = protectedProcedure
 
     publishSettings();
 
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    eventBus.emit('server:settings_updated', await getPublicSettings());
+
     const { password, ...loggedValues } = input;
 
     enqueueActivityLog({

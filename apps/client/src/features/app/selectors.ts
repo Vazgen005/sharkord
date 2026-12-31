@@ -3,6 +3,8 @@ import { createSelector } from '@reduxjs/toolkit';
 import { createCachedSelector } from 're-reselect';
 import type { IRootState } from '../store';
 
+export const pluginUiSelector = (state: IRootState) => state.app.pluginUi;
+
 export const appLoadingSelector = (state: IRootState) => state.app.appLoading;
 
 export const isAutoConnectingSelector = (state: IRootState) =>
@@ -39,6 +41,12 @@ export const freezeAnimatedAvatarsSelector = (state: IRootState) =>
 
 export const autoLoadYoutubeEmbedsSelector = (state: IRootState) =>
   state.app.autoLoadYoutubeEmbeds;
+
+export const alwaysShowAllEmbedsSelector = (state: IRootState) =>
+  state.app.alwaysShowAllEmbeds;
+
+export const disableEmbedsSelector = (state: IRootState) =>
+  state.app.disableEmbeds;
 
 export const convertAsciiEmojiSelector = (state: IRootState) =>
   state.app.convertAsciiEmoji;
